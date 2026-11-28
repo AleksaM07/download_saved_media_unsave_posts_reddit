@@ -1,0 +1,26 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Reddit exports, archives, and backups
+*.csv
+saved_posts/
+reddit_browser_unsave_backup_*.json
+reddit_unsave_backup_*.json
+*.json.tmp
+
+# Python tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
