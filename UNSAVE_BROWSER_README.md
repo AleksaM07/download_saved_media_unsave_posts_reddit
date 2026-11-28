@@ -38,3 +38,8 @@ The script archives visible item IDs and titles to a timestamped
 `reddit_browser_unsave_backup_*.json` before clicking anything. It repeatedly
 clears the first saved page so older items can surface, and stops safely if a
 whole batch fails or after the configured batch limit.
+
+The default two-second delay between unsave requests is intentionally
+conservative. If Reddit returns HTTP 429, stop refreshing and wait at least
+10-15 minutes before rerunning the same command. The backup makes interrupted
+runs safe to resume.

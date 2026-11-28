@@ -23,8 +23,13 @@ from urllib.parse import urlsplit
 
 LOGGER = logging.getLogger(__name__)
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,20}$")
-DEFAULT_DELAY_SECONDS = 0.5
+DEFAULT_DELAY_SECONDS = 2.0
 LOGIN_REDIRECT_TIMEOUT_MS = 10_000
+REDDIT_API_PATHS = {"/api/save", "/api/unsave"}
+
+
+class RedditRateLimitError(RuntimeError):
+    """Raised when Reddit rejects browser actions with HTTP 429."""
 
 
 @dataclass(frozen=True)
@@ -98,6 +103,31 @@ def is_saved_page(current_url: str, saved_url: str) -> bool:
     )
 
 
+def raise_if_rate_limited(page: Any, response_status: int | None = None) -> None:
+    """Raise a clear error if Reddit is displaying or returning HTTP 429."""
+    if response_status == 429:
+        raise RedditRateLimitError(
+            "Reddit returned HTTP 429. Wait at least 10-15 minutes before retrying."
+        )
+    if response_status is not None:
+        return
+
+    body = page.locator("body")
+    if body.count() == 0:
+        return
+    body_text = body.first.inner_text(timeout=2_000).casefold()
+    rate_limit_markers = (
+        "http error 429",
+        "too many requests",
+        "you are doing that too much",
+    )
+    if any(marker in body_text for marker in rate_limit_markers):
+        raise RedditRateLimitError(
+            "Reddit is displaying HTTP 429. Wait at least 10-15 minutes "
+            "without refreshing or logging in again, then rerun the script."
+        )
+
+
 def open_saved_page(
     page: Any, saved_url: str, *, force_navigation: bool = False
 ) -> None:
@@ -107,7 +137,7 @@ def open_saved_page(
 
     if force_navigation or not is_saved_page(page.url, saved_url):
         try:
-            page.goto(saved_url, wait_until="commit")
+            response = page.goto(saved_url, wait_until="commit")
         except PlaywrightError as exc:
             if "interrupted by another navigation" not in str(exc):
                 raise
@@ -125,8 +155,11 @@ def open_saved_page(
                 raise RuntimeError(
                     "Reddit's saved-page redirect did not finish within 10 seconds"
                 ) from timeout_exc
+            raise_if_rate_limited(page)
             return
+        raise_if_rate_limited(page, response.status if response else None)
     page.wait_for_load_state("domcontentloaded")
+    raise_if_rate_limited(page)
 
 
 def wait_for_login_redirect(page: Any, saved_url: str) -> bool:
@@ -141,6 +174,7 @@ def wait_for_login_redirect(page: Any, saved_url: str) -> bool:
         )
     except PlaywrightTimeoutError:
         return False
+    raise_if_rate_limited(page)
     return True
 
 
@@ -218,6 +252,8 @@ def preview_items(items: list[SavedItem], preview_limit: int) -> None:
 
 def click_unsave(page: Any, fullname: str, delay_seconds: float) -> bool:
     """Click one unsave control and confirm that it changed to save."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
     thing = page.locator(f'.thing[data-fullname="{fullname}"]')
     if thing.count() == 0:
         return False
@@ -225,8 +261,20 @@ def click_unsave(page: Any, fullname: str, delay_seconds: float) -> bool:
     if button.count() == 0 or button.inner_text().strip().casefold() != "unsave":
         return False
 
-    button.click()
+    response_status: int | None = None
+    try:
+        with page.expect_response(
+            lambda response: urlsplit(response.url).path in REDDIT_API_PATHS,
+            timeout=10_000,
+        ) as response_info:
+            button.click()
+        response_status = response_info.value.status
+    except PlaywrightTimeoutError:
+        # Keep the DOM-state check as a fallback if Reddit changes its endpoint.
+        LOGGER.debug("No save API response was observed for %s", fullname)
+
     page.wait_for_timeout(int(delay_seconds * 1000))
+    raise_if_rate_limited(page, response_status)
     return button.inner_text().strip().casefold() == "save"
 
 
@@ -245,8 +293,9 @@ def unsave_visible_batches(
     total_unsaved = 0
 
     for batch_number in range(1, max_batches + 1):
-        # Reload between batches so Reddit exposes the next page of saved items.
-        open_saved_page(page, saved_url, force_navigation=True)
+        if batch_number > 1:
+            # Reload only between batches so older saved items can surface.
+            open_saved_page(page, saved_url, force_navigation=True)
         items = get_saved_items(page)
         if not items:
             print(f"\nNo saved items remain visible. Unsaved {total_unsaved} items.")
@@ -259,15 +308,21 @@ def unsave_visible_batches(
         LOGGER.info("Batch %d: attempting %d items", batch_number, len(items))
         batch_successes = 0
 
-        for item in items:
-            if click_unsave(page, item.fullname, delay_seconds):
-                batch_successes += 1
-                total_unsaved += 1
-                LOGGER.info("Unsaved %s", item.fullname)
-            else:
-                LOGGER.warning(
-                    "The unsave control did not change for %s", item.fullname
-                )
+        try:
+            for item in items:
+                if click_unsave(page, item.fullname, delay_seconds):
+                    batch_successes += 1
+                    total_unsaved += 1
+                    LOGGER.info("Unsaved %s", item.fullname)
+                else:
+                    LOGGER.warning(
+                        "The unsave control did not change for %s", item.fullname
+                    )
+        except RedditRateLimitError as exc:
+            LOGGER.error("%s", exc)
+            print(f"Stopped safely after unsaving {total_unsaved} items.")
+            print(f"Backup written to: {backup_path.resolve()}")
+            return 1
 
         if batch_successes == 0:
             print("\nNo item in the current batch could be unsaved; stopping safely.")
